@@ -18,6 +18,13 @@ const CORE_METRIC_MAP = {
 
 type CoreSortKey = keyof typeof CORE_METRIC_MAP;
 
+// YouTube's Analytics API rejects `sort` on ratio/average metrics for a
+// per-video report (confirmed directly against the API — it errors with
+// "query is not supported", not a permission issue). These two are ranked
+// client-side instead, over a pool of the channel's top videos by views.
+const CLIENT_SORTED_KEYS = new Set<CoreSortKey>(["average_view_duration", "average_view_percentage"]);
+const RETENTION_POOL_SIZE = 200;
+
 const ALL_SORT_KEYS = [
   "views",
   "watch_time",
@@ -71,7 +78,7 @@ export function registerTopVideosTool(
     {
       title: "Get Top Videos",
       description:
-        "Rank the channel's videos by a chosen metric within a date range: views, watch_time, average_view_duration, average_view_percentage, subscribers_gained, estimated_revenue, impressions, or impressions_ctr. impressions/impressions_ctr come from the async bulk Reach report and may be unavailable if it hasn't produced data yet. Returns each video's metadata plus the requested metric and supporting metrics for context.",
+        "Rank the channel's videos by a chosen metric within a date range: views, watch_time, average_view_duration, average_view_percentage, subscribers_gained, estimated_revenue, impressions, or impressions_ctr. impressions/impressions_ctr come from the async bulk Reach report and may be unavailable if it hasn't produced data yet. average_view_duration/average_view_percentage are ranked over the channel's top 200 videos by views in the range (YouTube's Analytics API doesn't support server-side sorting by these ratio metrics), so an obscure low-view video with high retention could be missed. Returns each video's metadata plus the requested metric and supporting metrics for context.",
       inputSchema: {
         start_date: dateStringSchema,
         end_date: dateStringSchema,
@@ -121,19 +128,45 @@ export function registerTopVideosTool(
           });
         } else {
           const sortKey = input.sort_by as CoreSortKey;
-          const apiMetric = CORE_METRIC_MAP[sortKey];
-          const metrics = sortKey === "estimated_revenue" ? [...BASE_CORE_METRICS, "estimatedRevenue"] : BASE_CORE_METRICS;
+          const outputKey = CORE_OUTPUT_KEYS[sortKey];
 
-          const rows = await analyticsService.getTopVideosByMetric(period, metrics, apiMetric, order, limit);
-
-          entries = rows.map((row) => {
-            const formatted = formatCoreMetrics(row);
-            return {
+          if (CLIENT_SORTED_KEYS.has(sortKey)) {
+            const pool = await analyticsService.getTopVideosByMetric(
+              period,
+              BASE_CORE_METRICS,
+              "views",
+              "desc",
+              RETENTION_POOL_SIZE,
+            );
+            const formattedPool = pool.map((row) => ({
               videoId: String(row.video),
-              requestedValue: formatted[CORE_OUTPUT_KEYS[sortKey]] ?? null,
+              formatted: formatCoreMetrics(row),
+            }));
+            formattedPool.sort((a, b) => {
+              const diff = a.formatted[outputKey] - b.formatted[outputKey];
+              return order === "desc" ? -diff : diff;
+            });
+            entries = formattedPool.slice(0, limit).map(({ videoId, formatted }) => ({
+              videoId,
+              requestedValue: formatted[outputKey] ?? null,
               supportingMetrics: formatted,
-            };
-          });
+            }));
+          } else {
+            const apiMetric = CORE_METRIC_MAP[sortKey];
+            const metrics =
+              sortKey === "estimated_revenue" ? [...BASE_CORE_METRICS, "estimatedRevenue"] : BASE_CORE_METRICS;
+
+            const rows = await analyticsService.getTopVideosByMetric(period, metrics, apiMetric, order, limit);
+
+            entries = rows.map((row) => {
+              const formatted = formatCoreMetrics(row);
+              return {
+                videoId: String(row.video),
+                requestedValue: formatted[outputKey] ?? null,
+                supportingMetrics: formatted,
+              };
+            });
+          }
         }
 
         const metadata = await videoService.getVideosByIds(entries.map((e) => e.videoId));
